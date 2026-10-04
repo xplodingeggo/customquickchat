@@ -242,8 +242,9 @@ function M.build_request(cfg, system, user)
     local body = hebnix.json_encode({
         model = cfg.ollama_model ~= "" and cfg.ollama_model or "gemma3:4b",
         stream = false,
-        -- keeps the model loaded between roasts; a cold load takes ~15s
-        keep_alive = "30m",
+        -- unload soon after the last roast; without a GPU build of Ollama
+        -- the model sits in system RAM (~3.5GB) for as long as it's loaded
+        keep_alive = "2m",
         messages = {
             { role = "system", content = system },
             { role = "user", content = user },
