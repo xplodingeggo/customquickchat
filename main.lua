@@ -53,6 +53,14 @@ local my_team_num = nil
 local team_scores = {}
 local pending_goal = nil -- {scorer_shortcut=, scorer_team=, pre_scores=, ts=}
 
+-- live chat log shown on the right of the settings page. fed by Hebnix's
+-- "ChatMessage" event (Settings > Hebnix > System > Export LAN Chat), and
+-- cleared whenever a new match starts. lines: {sender=, text=, time=}
+local CHAT_LOG_MAX = 200
+local chat_log = {}
+local chat_names = {}     -- account id (lowercase) -> display name, from UpdateState
+local chat_match_guid = nil
+
 -- persistence
 
 local function save_chats()
@@ -77,6 +85,46 @@ local function load_chats()
     end
     if needs_save then
         save_chats()
+    end
+end
+
+-- chat log
+
+-- the account-id portion only ("Epic|abc123|0" -> "abc123"); same job as
+-- account_id() below, which is defined after this section
+local function account_id_of(primary_id)
+    if not primary_id or primary_id == "" then
+        return nil
+    end
+    return string.lower(tostring(primary_id)):match("^[^|]+|([^|]+)")
+end
+
+local function clear_chat_log()
+    chat_log = {}
+end
+
+local function add_chat_line(sender, text, time)
+    chat_log[#chat_log + 1] = { sender = sender, text = text, time = time }
+    if #chat_log > CHAT_LOG_MAX then
+        table.remove(chat_log, 1)
+    end
+end
+
+-- remembers who is who for the log, and clears the log when the match changes
+-- (MatchGuid differs from the last UpdateState)
+local function track_match(update_state)
+    local guid = update_state.MatchGuid
+    if guid ~= nil and guid ~= "" and guid ~= chat_match_guid then
+        if chat_match_guid ~= nil then
+            clear_chat_log()
+        end
+        chat_match_guid = guid
+    end
+    for _, p in ipairs(update_state.Players or {}) do
+        local id = account_id_of(p.PrimaryId or p.primary_id)
+        if id and p.Name then
+            chat_names[id] = p.Name
+        end
     end
 end
 
@@ -238,7 +286,12 @@ end
 function plugin.on_game_event(event_type, event)
     local d = event.data or {}
 
-    if event_type == "UpdateState" then
+    if event_type == "ChatMessage" then
+        add_chat_line(d.sender, d.text, d.time)
+    elseif event_type == "MatchCreated" then
+        clear_chat_log()
+    elseif event_type == "UpdateState" then
+        track_match(d)
         resolve_local_player(d)
         update_team_scores(d)
     elseif event_type == "GoalScored" then
@@ -323,7 +376,42 @@ function plugin.on_tick()
     end
 end
 
-function plugin.on_settings(ui)
+local function chat_line_label(line)
+    local clock = ""
+    if line.time then
+        local ok, text = pcall(os.date, "%H:%M:%S", line.time)
+        if ok then clock = "[" .. text .. "] " end
+    end
+    local id = string.lower(tostring(line.sender or ""))
+    local mine = local_primary_id ~= nil and id ~= "" and id == account_id_of(local_primary_id)
+    local who = chat_names[id] or (mine and local_username) or string.sub(id, 1, 8)
+    return clock .. who .. ": " .. tostring(line.text), mine
+end
+
+local function draw_chat_log(ui)
+    ui.heading("Chat log")
+    ui.label("Clears when a new match starts.")
+    if ui.button("Clear") then
+        clear_chat_log()
+    end
+    ui.space(4)
+    if #chat_log == 0 then
+        ui.label("No chat yet. Needs Settings > Hebnix > System > Export LAN Chat.")
+        return
+    end
+    ui.scroll_area(420, function(ui)
+        for _, line in ipairs(chat_log) do
+            local text, mine = chat_line_label(line)
+            if mine then
+                ui.colored_label("#5dade2", text)
+            else
+                ui.label(text)
+            end
+        end
+    end)
+end
+
+local function draw_settings(ui)
     ui.checkbox("debug_logs", "debug logs (spams the console, off by default)", false)
     ui.space(6)
     ui.heading("Quick Chat")
@@ -395,6 +483,10 @@ function plugin.on_settings(ui)
     ui.space(6)
     ui.label("Local player: " .. tostring(local_username or "resolving...")
         .. (my_shortcut and (", team " .. tostring(my_team_num)) or ""))
+end
+
+function plugin.on_settings(ui)
+    ui.columns(function(ui) draw_settings(ui) end, function(ui) draw_chat_log(ui) end, 300)
 end
 
 return plugin
