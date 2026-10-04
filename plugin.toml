@@ -1,5 +1,5 @@
 name = "QuickChat"
 author = "xplodingeggo"
-version = "1.3.0"
+version = "1.4.0"
 entry = "main.lua"
 plugin_id = "ef8923b69088ed7e078f3ce65dce6714"
