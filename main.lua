@@ -2,11 +2,16 @@
 -- automatically on an in-game event (goal, demo, save, etc), instead of
 -- typing them out in game every time.
 --
--- uses hebnix.chat.send(channel, message), which taps whatever key you've
--- actually got that channel bound to, types the message, and hits enter.
--- works while playing, since sending chat isn't a competitive advantage.
+-- uses hebnix.chat.say(message, channel): a real chat message sent straight
+-- through the game's chat, no keybinds or typing involved, so it works
+-- whatever has focus. needs Match Tools > Chat > Chat Functions turned on.
 
 local plugin = {}
+
+-- hebnix.chat.say calls the channel "all" where QuickChat says "global"
+local function say(channel, text)
+    return hebnix.chat.say(text, channel == "global" and "all" or channel)
+end
 
 local trashtalk = require("trashtalk")
 
@@ -29,6 +34,7 @@ local TRIGGERS = {
     "an opponent hits the crossbar",
     "you get an assist",
     "you make a save",
+    "30 seconds left",
     "match ends",
 }
 
@@ -56,7 +62,7 @@ local team_scores = {}
 local pending_goal = nil -- {scorer_shortcut=, scorer_team=, pre_scores=, ts=}
 
 -- live chat log shown on the right of the settings page. fed by Hebnix's
--- "ChatMessage" event (Settings > Hebnix > System > Export LAN Chat), and
+-- chat export (the chat export game mod in Hebnix, read with hebnix.chat.history), and
 -- cleared whenever a new match starts. lines: {sender=, text=, time=}
 local CHAT_LOG_MAX = 200
 local chat_log = {}
@@ -72,24 +78,46 @@ local AI_TIMEOUT = 10         -- seconds; a late roast is a stale roast
 local AI_TEST_TIMEOUT = 90    -- the test button also warms the model up
 local AI_QUEUE_TTL = 20
 local AI_MATCH_GRACE = 10     -- no roasts in the first seconds of a match
+local AI_CHAT_COOLDOWN = 3.5  -- seconds between chat-reply requests, so a busy chat can't flood
 local AI_TRIGGERS = {
     -- kind -> settings key, label
     { kind = "chat", key = "ai_on_chat", label = "an opponent types in chat" },
     { kind = "goal", key = "ai_on_goal", label = "your team scores" },
+    { kind = "goal_against", key = "ai_on_goal_against", label = "an opponent scores" },
     { kind = "own_goal", key = "ai_on_own_goal", label = "an opponent scores an own goal" },
     { kind = "demo", key = "ai_on_demo", label = "you demo an opponent" },
-    { kind = "crossbar", key = "ai_on_crossbar", label = "an opponent hits the crossbar" },
+    { kind = "demoed", key = "ai_on_demoed", label = "an opponent demos you" },
+    { kind = "time30", key = "ai_on_time30", label = "30 seconds are left" },
     { kind = "win", key = "ai_on_win", label = "your team wins" },
 }
 local ai_busy = nil           -- {id=, ts=, kind=, test=}
 local ai_seq = 0
-local ai_last = -1e9          -- monotonic time of the last request
+local ai_chat_last = -1e9     -- monotonic time of the last chat-reply request
 local ai_count = 0            -- lines sent this match
 local ai_match_start = nil
 local ai_queue = nil          -- {line=, ts=}
 local ai_recent = {}          -- lines we sent, so they're never answered
 local safe_to_type = true     -- false while the ball is in play
 local ai_new_match            -- defined with the rest of the AI code below
+local last_state = nil        -- the latest UpdateState, for the match summary
+local recent_events = {}      -- short lines about what just happened, newest last
+local EVENTS_MAX = 6
+local clock_prev = nil        -- last TimeSeconds seen, to catch the 30 second mark
+
+-- a player as the model should read them: "Name (us)" / "Name (them)"
+local function who(p)
+    if type(p) ~= "table" or not p.Name then return "someone" end
+    local side = ""
+    if my_team_num ~= nil and p.TeamNum ~= nil then
+        side = p.TeamNum == my_team_num and " (us)" or " (them)"
+    end
+    return tostring(p.Name) .. side
+end
+
+local function note_event(text)
+    recent_events[#recent_events + 1] = text
+    if #recent_events > EVENTS_MAX then table.remove(recent_events, 1) end
+end
 
 -- persistence
 
@@ -133,8 +161,11 @@ local function clear_chat_log()
     chat_log = {}
 end
 
-local function add_chat_line(sender, text, time, tag)
-    chat_log[#chat_log + 1] = { sender = sender, text = text, time = time, tag = tag }
+-- name / is_self come from Hebnix's screen chat reader; LAN chat leaves them nil
+local function add_chat_line(sender, text, time, tag, name, is_self)
+    chat_log[#chat_log + 1] = {
+        sender = sender, text = text, time = time, tag = tag, name = name, is_self = is_self,
+    }
     if #chat_log > CHAT_LOG_MAX then
         table.remove(chat_log, 1)
     end
@@ -148,6 +179,7 @@ end
 -- remembers who is who for the log, and clears the log when the match changes
 -- (MatchGuid differs from the last UpdateState)
 local function track_match(update_state)
+    last_state = update_state
     local guid = update_state.MatchGuid
     if guid ~= nil and guid ~= "" and guid ~= chat_match_guid then
         if chat_match_guid ~= nil then
@@ -182,7 +214,7 @@ local function fire_chats_for(trigger)
             if chat.progress >= need then
                 chat.progress = 0
                 -- same unfocused-throws hazard as the bind-press path below
-                pcall(hebnix.chat.send, chat.channel, chat.text)
+                pcall(say, chat.channel, chat.text)
             end
         end
     end
@@ -227,12 +259,13 @@ end
 -- AI trash talker
 
 local function ai_config()
+    local id = trashtalk.provider(hebnix.get_string("ai_provider", "gemini")).id
     return {
-        provider = hebnix.get_string("ai_provider", "ollama"),
+        provider = id,
+        -- Gemini's key and model lived under their own names before 2.0.0
+        key = hebnix.get_string("ai_key_" .. id, id == "gemini" and hebnix.get_string("ai_gemini_key", "") or ""),
+        model = hebnix.get_string("ai_model_" .. id, id == "gemini" and hebnix.get_string("ai_gemini_model", "") or ""),
         ollama_url = hebnix.get_string("ai_ollama_url", ""),
-        ollama_model = hebnix.get_string("ai_ollama_model", ""),
-        gemini_key = hebnix.get_string("ai_gemini_key", ""),
-        gemini_model = hebnix.get_string("ai_gemini_model", ""),
     }
 end
 
@@ -248,24 +281,86 @@ local function is_my_account(id)
     return local_primary_id ~= nil and id ~= nil and id == account_id(local_primary_id)
 end
 
--- the last few real chat lines, for context
+-- score, clock and player stats as plain text for the model, or nil
+local function match_summary()
+    local st = last_state
+    if not st then return nil end
+    local game = st.Game or {}
+    local parts = {}
+    if my_team_num ~= nil then
+        local mine, theirs = 0, 0
+        for _, t in ipairs(game.Teams or {}) do
+            if t.TeamNum == my_team_num then mine = t.Score or 0 else theirs = t.Score or 0 end
+        end
+        parts[#parts + 1] = "Score " .. mine .. "-" .. theirs .. " (us-them)"
+    end
+    local left = tonumber(game.TimeSeconds)
+    if game.bOvertime then
+        parts[#parts + 1] = "overtime"
+    elseif left then
+        parts[#parts + 1] = string.format("%d:%02d left", math.floor(left / 60), math.floor(left % 60))
+    end
+    local lines = { table.concat(parts, ", ") }
+    for _, p in ipairs(st.Players or {}) do
+        if p.Name and p.TeamNum ~= nil then
+            local me = my_shortcut ~= nil and p.Shortcut == my_shortcut
+            lines[#lines + 1] = string.format("%s%s: %s goals, %s shots, %s saves, %s assists, %s demos",
+                me and "me, " or "", who(p), p.Goals or 0, p.Shots or 0, p.Saves or 0, p.Assists or 0, p.Demos or 0)
+        end
+    end
+    return table.concat(lines, "\n")
+end
+
+-- who the model plays as and who is on which side, from the latest UpdateState
+local function roster_text()
+    if not last_state or my_team_num == nil then return nil end
+    local me, mates, foes = nil, {}, {}
+    for _, p in ipairs(last_state.Players or {}) do
+        if p.Name and p.TeamNum ~= nil then
+            if my_shortcut ~= nil and p.Shortcut == my_shortcut then
+                me = tostring(p.Name)
+            elseif p.TeamNum == my_team_num then
+                mates[#mates + 1] = tostring(p.Name)
+            else
+                foes[#foes + 1] = tostring(p.Name)
+            end
+        end
+    end
+    return string.format("You are %s, on the %s team. Your teammates: %s. Opponents: %s.",
+        me or "the local player", my_team_num == 0 and "blue" or "orange",
+        #mates > 0 and table.concat(mates, ", ") or "none",
+        #foes > 0 and table.concat(foes, ", ") or "none")
+end
+
+-- the last 10 distinct real chat lines, for context. repeats from the same
+-- player (spammed quick chats) fold into one "(xN)" entry at the newest spot
 local function ai_recent_chat()
-    local lines = {}
+    local lines, seen = {}, {}
     for i = #chat_log, 1, -1 do
         local line = chat_log[i]
         if not line.tag then
             local id = string.lower(tostring(line.sender or ""))
-            local who = is_my_account(id) and "me" or (chat_names[id] or "someone")
-            table.insert(lines, 1, who .. ": " .. tostring(line.text))
-            if #lines >= 4 then break end
+            local who = (line.is_self or is_my_account(id)) and "me" or (chat_names[id] or line.name or "someone")
+            local text = who .. ": " .. tostring(line.text)
+            if seen[text] then
+                seen[text].count = seen[text].count + 1
+            elseif #lines < 10 then
+                seen[text] = { text = text, count = 1 }
+                table.insert(lines, 1, seen[text])
+            else
+                break
+            end
         end
+    end
+    for i, entry in ipairs(lines) do
+        lines[i] = entry.count > 1 and (entry.text .. " (x" .. entry.count .. ")") or entry.text
     end
     return lines
 end
 
 local function ai_send(line)
     local channel = hebnix.get_string("ai_channel", "global")
-    local ok, err = pcall(hebnix.chat.send, channel, line)
+    local ok, err = pcall(say, channel, line)
     if ok then
         ai_count = ai_count + 1
         ai_recent[#ai_recent + 1] = line
@@ -295,20 +390,30 @@ local function ai_trigger(kind, context, test)
         for _, t in ipairs(AI_TRIGGERS) do
             if t.kind == kind and not hebnix.get_bool(t.key, true) then return end
         end
-        if ai_count >= math.floor(hebnix.get_number("ai_max_per_match", 6)) then return end
-        if now - ai_last < hebnix.get_number("ai_cooldown", 25) then return end
         if ai_match_start and now - ai_match_start < AI_MATCH_GRACE then return end
+        if kind == "chat" and now - ai_chat_last < AI_CHAT_COOLDOWN then return end
         if ai_queue then return end
     end
     if ai_busy then return end
 
     local cfg = ai_config()
-    if cfg.provider == "gemini" and cfg.gemini_key == "" then
-        ai_note("[AI error]", "no Gemini API key set")
+    if trashtalk.provider(cfg.provider).key_url and cfg.key == "" then
+        ai_note("[AI error]", "no " .. trashtalk.provider(cfg.provider).label .. " API key set"
+            .. (cfg.provider ~= "gemini" and " (Gemini is the recommended free provider)" or ""))
         return
     end
 
-    local prompt = { "Event: " .. context }
+    local prompt = {}
+    local roster = roster_text()
+    if roster then prompt[1] = roster end
+    prompt[#prompt + 1] = "Event: " .. context
+    local summary = match_summary()
+    if summary and hebnix.get_bool("ai_use_stats", true) then
+        prompt[#prompt + 1] = "Match so far:\n" .. summary
+        if #recent_events > 0 then
+            prompt[#prompt + 1] = "Recent plays:\n" .. table.concat(recent_events, "\n")
+        end
+    end
     local recent = ai_recent_chat()
     if #recent > 0 then
         prompt[#prompt + 1] = "Recent chat (do not repeat it):\n" .. table.concat(recent, "\n")
@@ -316,12 +421,12 @@ local function ai_trigger(kind, context, test)
     prompt[#prompt + 1] = "Your line:"
     local url, body, headers = trashtalk.build_request(
         cfg,
-        trashtalk.system_prompt(hebnix.get_number("ai_spice", 2)),
+        trashtalk.system_prompt(hebnix.get_number("ai_spice", 2), hebnix.get_string("ai_persona", "default")),
         table.concat(prompt, "\n\n")
     )
     ai_seq = ai_seq + 1
     ai_busy = { id = "ai_" .. ai_seq, ts = now, kind = kind, test = test, provider = cfg.provider }
-    ai_last = now
+    if kind == "chat" then ai_chat_last = now end
     dlog("AI request (" .. kind .. "): " .. context)
     hebnix.http_request_async(ai_busy.id, "POST", url, body, headers)
 end
@@ -334,10 +439,11 @@ local function ai_handle_result(req_id, status, body)
     ai_busy = nil
     local raw, err = trashtalk.parse_response(req.provider, status, body)
     if not raw then
-        ai_note("[AI error]", err)
+        ai_note("[AI error]", err .. (req.provider ~= "gemini" and "  (try Gemini, the recommended free provider)" or ""))
         return
     end
-    local line, why = trashtalk.vet(raw, ai_extra_blocked())
+    local persona = trashtalk.persona(hebnix.get_string("ai_persona", "default"))
+    local line, why = trashtalk.vet(raw, ai_extra_blocked(), persona.allow)
     if not line then
         local shown = tostring(raw):gsub("[\r\n]+", " ")
         ai_note("[AI blocked]", why .. "  (" .. shown:sub(1, 80) .. ")")
@@ -369,7 +475,7 @@ end
 
 local function ai_on_chat(d)
     local id = string.lower(tostring(d.sender or ""))
-    if id == "" or is_my_account(id) then
+    if id == "" or d.is_self or is_my_account(id) then
         return
     end
     for _, line in ipairs(ai_recent) do
@@ -379,7 +485,7 @@ local function ai_on_chat(d)
     if team ~= nil and my_team_num ~= nil and team == my_team_num then
         return -- teammate
     end
-    local name = chat_names[id] or "an opponent"
+    local name = chat_names[id] or d.name or "an opponent"
     ai_trigger("chat", "Opponent \"" .. name .. "\" typed in chat: \"" .. tostring(d.text) .. "\"")
 end
 
@@ -395,7 +501,9 @@ end
 -- per-match limits reset; called on MatchCreated and when the MatchGuid
 -- changes (joining mid-match doesn't always send MatchCreated)
 function ai_new_match()
+    recent_events = {}
     ai_count = 0
+    clock_prev = nil
     ai_match_start = hebnix.monotonic_seconds()
     ai_queue = nil
     safe_to_type = true
@@ -429,6 +537,10 @@ local function resolve_pending_goal(benefiting_team, scores)
             local who = goal.scorer_shortcut == my_shortcut and "I" or ("My teammate " .. scorer)
             ai_trigger("goal", who .. " just scored against the opponents." .. score_text(scores))
         end
+    elseif my_team_num ~= nil and goal.scorer_team ~= nil and goal.scorer_team == benefiting_team then
+        -- a real opponent goal; our own goals for them aren't worth a line
+        ai_trigger("goal_against", "Opponent " .. (goal.scorer_name or "someone") .. " just scored against us."
+            .. score_text(scores) .. " React in your voice: an excuse, some cope, or a jab at how lucky it was.")
     end
 end
 
@@ -458,6 +570,7 @@ end
 
 local function handle_goal_scored(d)
     local scorer = d.Scorer or {}
+    note_event(who(scorer) .. " scored" .. (d.GoalSpeed and string.format(" (%.0f kph)", d.GoalSpeed) or ""))
     pending_goal = {
         scorer_shortcut = scorer.Shortcut,
         scorer_team = scorer.TeamNum,
@@ -469,6 +582,7 @@ end
 
 local function handle_crossbar_hit(d)
     local hitter = d.BallLastTouch and d.BallLastTouch.Player
+    if hitter then note_event(who(hitter) .. " hit the crossbar") end
     if not hitter or my_shortcut == nil then
         return
     end
@@ -478,11 +592,20 @@ local function handle_crossbar_hit(d)
         fire_chats_for("a teammate hits the crossbar")
     else
         fire_chats_for("an opponent hits the crossbar")
-        ai_trigger("crossbar", "Opponent " .. tostring(hitter.Name or "someone") .. " hit the crossbar and did not score.")
     end
 end
 
 local function handle_statfeed(d)
+    local name, main, second = tostring(d.EventName), d.MainTarget, d.SecondaryTarget
+    if name == "Demolish" then
+        note_event(who(main) .. " demolished " .. who(second))
+    elseif name == "Save" or name == "EpicSave" then
+        note_event(who(main) .. " made a save")
+    elseif name == "Assist" or name == "Shot" or name == "ShotOnGoal" then
+        note_event(who(main) .. " got a " .. (name == "Assist" and "assist" or "shot on goal"))
+    elseif name == "OwnGoal" then
+        note_event(who(main) .. " scored an own goal")
+    end
     if my_shortcut == nil then
         return
     end
@@ -498,6 +621,10 @@ local function handle_statfeed(d)
             end
         elseif secondary_shortcut == my_shortcut then
             fire_chats_for("you get demoed")
+            local attacker = d.MainTarget
+            if attacker and (my_team_num == nil or attacker.TeamNum ~= my_team_num) then
+                ai_trigger("demoed", "Opponent " .. tostring(attacker.Name or "someone") .. " just demolished me.")
+            end
         end
     elseif d.EventName == "Assist" and main_shortcut == my_shortcut then
         fire_chats_for("you get an assist")
@@ -506,7 +633,67 @@ local function handle_statfeed(d)
     end
 end
 
+-- fires once per match when the clock crosses 30 seconds. needs a previous
+-- reading above 30, so joining a match already under 30 doesn't fire late.
+local function check_clock(update_state)
+    local game = update_state.Game or {}
+    local left = tonumber(game.TimeSeconds)
+    if game.bOvertime or left == nil then
+        clock_prev = nil
+        return
+    end
+    if clock_prev ~= nil and clock_prev > 30 and left <= 30 then
+        fire_chats_for("30 seconds left")
+        ai_trigger("time30", "There are 30 seconds left in the match." .. score_text(team_scores)
+            .. " React in your voice to the clock running down.")
+    end
+    clock_prev = left
+end
+
 -- lifecycle
+
+-- chat comes from hebnix.chat.history (needs Export Chat on in Hebnix): poll it
+-- and feed whatever is new through the same path ChatMessage events used.
+-- Quick chats arrive already turned into their text.
+local chat_prev = nil -- last snapshot; nil until the first poll so old chat isn't replayed
+local chat_polled = -1e9
+
+local function poll_chat()
+    local now = hebnix.monotonic_seconds()
+    if now - chat_polled < 2 then return end
+    chat_polled = now
+    local ok, cur = pcall(hebnix.chat.history, 60)
+    if not ok or type(cur) ~= "table" then return end
+    local same = function(a, b)
+        return a.time == b.time and a.player == b.player and a.message == b.message
+    end
+    if chat_prev ~= nil then
+        -- the largest k where the end of the last snapshot is the start of this one
+        local k = 0
+        for n = math.min(#chat_prev, #cur), 1, -1 do
+            local match = true
+            for i = 1, n do
+                if not same(chat_prev[#chat_prev - n + i], cur[i]) then match = false break end
+            end
+            if match then k = n break end
+        end
+        for i = k + 1, #cur do
+            local m = cur[i]
+            local id = nil
+            for account, name in pairs(chat_names) do
+                if name == m.player then id = account break end
+            end
+            local is_self = local_username ~= nil and m.player == local_username
+            local d = {
+                sender = id or string.lower(tostring(m.player)),
+                text = m.message, time = m.time, name = m.player, is_self = is_self,
+            }
+            add_chat_line(d.sender, d.text, d.time, nil, d.name, is_self)
+            ai_on_chat(d)
+        end
+    end
+    chat_prev = cur
+end
 
 function plugin.on_load()
     load_chats()
@@ -517,10 +704,7 @@ end
 function plugin.on_game_event(event_type, event)
     local d = event.data or {}
 
-    if event_type == "ChatMessage" then
-        add_chat_line(d.sender, d.text, d.time)
-        ai_on_chat(d)
-    elseif event_type == "MatchCreated" then
+    if event_type == "MatchCreated" then
         clear_chat_log()
         ai_new_match()
     elseif event_type == "GoalReplayStart" then
@@ -531,6 +715,7 @@ function plugin.on_game_event(event_type, event)
         track_match(d)
         resolve_local_player(d)
         update_team_scores(d)
+        check_clock(d)
     elseif event_type == "GoalScored" then
         safe_to_type = true
         handle_goal_scored(d)
@@ -553,6 +738,7 @@ function plugin.on_game_event(event_type, event)
         team_scores = {}
         pending_goal = nil
         ai_queue = nil
+        clock_prev = nil
         safe_to_type = true
         for _, chat in ipairs(chats) do
             chat.progress = 0
@@ -566,6 +752,7 @@ function plugin.on_http_result(req_id, status, body, headers)
 end
 
 function plugin.on_tick()
+    poll_chat()
     ai_tick()
 
     -- resolve local player's identity once, from Launch.log
@@ -586,12 +773,8 @@ function plugin.on_tick()
             chats[capture_index].bind = bind
             save_chats()
             -- the key just used to capture this bind is often still
-            -- physically held down for a tick or two after capture
-            -- completes; mark it as already-held so the fire-on-press loop
-            -- below doesn't treat that as a fresh press and try to send
-            -- immediately (usually while focus is still on Hebnix's own
-            -- settings window, not Rocket League, which hebnix.chat.send
-            -- rejects outright and crashes the whole plugin on).
+            -- physically held for a tick or two after capture; mark it as
+            -- already-held so it isn't treated as a fresh press and sent.
             held_binds[capture_index] = true
             capture_index = nil
         elseif status == "timeout" then
@@ -611,15 +794,10 @@ function plugin.on_tick()
         if bind and bind ~= "" then
             local down = hebnix.is_bind_pressed(bind)
             if down and not held_binds[i] then
-                -- hebnix.chat.send throws (not just returns false) if RL isn't
-                -- focused when this fires - e.g. the bind key is still held
-                -- while alt-tabbed back to Hebnix's own Settings window, or
-                -- shared with some other app's shortcut. rl_connected() only
-                -- means the game process is running, not that it has focus,
-                -- so this can happen on any freshly-pressed bind, not just
-                -- right after capture. an uncaught error here force-disables
-                -- the whole plugin, so pcall it instead of letting it crash.
-                pcall(hebnix.chat.send, chat.channel, chat.text)
+                -- hebnix.chat.say throws if Chat Functions is off or StatsAPI
+                -- is disconnected, and an uncaught error force-disables the
+                -- whole plugin, so pcall it.
+                pcall(say, chat.channel, chat.text)
             end
             held_binds[i] = down
         end
@@ -636,8 +814,10 @@ local function chat_line_label(line)
         return clock .. line.tag .. " " .. tostring(line.text), false, true
     end
     local id = string.lower(tostring(line.sender or ""))
-    local mine = local_primary_id ~= nil and id ~= "" and id == account_id_of(local_primary_id)
-    local who = chat_names[id] or (mine and local_username) or string.sub(id, 1, 8)
+    local mine = line.is_self == true
+        or (local_primary_id ~= nil and id ~= "" and id == account_id_of(local_primary_id))
+    -- your own lines show your Launch.log username, not RL's "YOU"
+    local who = (mine and local_username) or chat_names[id] or line.name or string.sub(id, 1, 8)
     return clock .. who .. ": " .. tostring(line.text), mine
 end
 
@@ -649,7 +829,7 @@ local function draw_chat_log(ui)
     end
     ui.space(4)
     if #chat_log == 0 then
-        ui.label("No chat yet. Needs Settings > Hebnix > System > Export LAN Chat.")
+        ui.label("No chat yet. Needs the chat export game mod in Hebnix.")
         return
     end
     ui.scroll_area(420, function(ui)
@@ -666,35 +846,60 @@ local function draw_chat_log(ui)
     end)
 end
 
+local persona_cat_seen = nil -- category last drawn, to spot the user picking another
+
 local function draw_trash_talker(ui)
     ui.label("Reads the LAN chat log and match events, and roasts the other team's")
-    ui.label("gameplay in game chat. Needs Export LAN Chat on for chat replies.")
+    ui.label("gameplay in game chat. Needs the chat export game mod on for chat replies.")
     ui.space(4)
     ui.checkbox("ai_enabled", "Enabled", false)
+    ui.checkbox("ai_use_stats", "Give the AI the score, clock, player stats and recent plays", true)
     ui.checkbox("ai_preview", "Preview only (show lines here, never type them in game)", true)
     ui.space(4)
 
-    local provider = ui.combo_box("ai_provider", "Provider", { "ollama", "gemini" })
-    if provider == "gemini" then
+    local labels = {}
+    for i, p in ipairs(trashtalk.PROVIDERS) do labels[i] = p.id end
+    local id = ui.combo_box("ai_provider", "Provider", labels)
+    local p = trashtalk.provider(id)
+    if p.id == "gemini" then
+        ui.label("Gemini (recommended: free key, fast and reliable)")
+    else
+        ui.label(p.label .. "  -  tip: Gemini is the recommended provider, it's free and works best")
+    end
+    if p.key_url then
+        if ui.button("Get an API key") then hebnix.open_url(p.key_url) end
+        local key_id = "ai_key_" .. p.id
         if hebnix.get_bool("ai_show_key", false) then
-            ui.text_input("ai_gemini_key", "Gemini API key (press Enter to save)")
+            ui.text_input(key_id, p.label .. " API key (press Enter to save)")
         else
-            local has_key = hebnix.get_string("ai_gemini_key", "") ~= ""
+            local has_key = hebnix.get_string(key_id, "") ~= ""
             ui.label(has_key and "API key saved (hidden)" or "No API key yet")
         end
         ui.checkbox("ai_show_key", "Show / edit API key", false)
-        ui.text_input("ai_gemini_model", "model, default gemini-2.5-flash")
         ui.label("The key is stored unencrypted in Hebnix's plugin settings.")
     else
         ui.text_input("ai_ollama_url", "Ollama URL, default http://localhost:11434")
-        ui.text_input("ai_ollama_model", "model, default gemma3:4b")
     end
+    ui.text_input("ai_model_" .. p.id, "model, default " .. p.model)
     ui.space(4)
 
     ui.combo_box("ai_channel", "Channel", { "global", "team" })
+    local cat_names = {}
+    for i, c in ipairs(trashtalk.CATEGORIES) do cat_names[i] = c.name end
+    if persona_cat_seen == nil then
+        -- first draw: open on the saved persona's category
+        persona_cat_seen = trashtalk.category_of(trashtalk.persona(hebnix.get_string("ai_persona", "default")).id)
+        hebnix.set("ai_category", persona_cat_seen)
+    end
+    local cat = ui.combo_box("ai_category", "Category", cat_names)
+    local persona_labels = trashtalk.persona_labels(cat)
+    if cat ~= persona_cat_seen then
+        -- user picked another category: start on its first persona
+        persona_cat_seen = cat
+        hebnix.set("ai_persona", persona_labels[1])
+    end
+    ui.combo_box("ai_persona", "Persona", persona_labels)
     ui.slider("ai_spice", "Spice (1 friendly, 3 cocky)", 1, 3, 2)
-    ui.slider("ai_cooldown", "Cooldown (seconds)", 10, 120, 25)
-    ui.slider("ai_max_per_match", "Max lines per match", 1, 20, 6)
     ui.space(4)
     ui.label("Roast when:")
     for _, t in ipairs(AI_TRIGGERS) do
